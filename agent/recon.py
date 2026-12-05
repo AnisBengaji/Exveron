@@ -1,10 +1,12 @@
 """Autonomous recon: map a target's attack surface so the planner can generate
-objectives instead of reading a hardcoded methodology. Starts with an nmap
-port/service scan to discover what is actually listening, then maps HTTP on the
-web ports it finds. Deterministic and code-driven — the agent does exploitation."""
+objectives instead of a hardcoded methodology. nmap finds the web ports; then a
+seed+swagger baseline plus real discovery (katana crawl, ffuf content discovery,
+arjun param mining) builds the surface. Every external tool is optional — recon
+degrades gracefully if one is missing. Deterministic; the agent does exploitation."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,7 +18,7 @@ from html.parser import HTMLParser
 
 _UA = {"User-Agent": "recon/1.0"}
 _TIMEOUT = 8
-_ID_RE = re.compile(r"/\d+(?:/|$)")
+_ID_RE = re.compile(r"/[A-Za-z][\w-]*/\d+(?:/|$)")
 _NMAP_PORTS = "80,443,3000,8080,8000,8443,5000,8888,9000"
 _WEB_PORTS = {80, 443, 3000, 8080, 8000, 8443, 5000, 8888, 9000}
 
@@ -27,6 +29,12 @@ _SEED_PATHS = [
     "/rest/products", "/rest/basket/1", "/api/baskets/1", "/ftp",
     "/metrics", "/admin", "/rest/admin/application-version",
     "/.well-known/security.txt",
+]
+
+_WORDLISTS = [
+    "/usr/share/seclists/Discovery/Web-Content/common.txt",
+    "/usr/share/wordlists/dirb/common.txt",
+    "/usr/share/wordlists/dirbuster/directory-list-2.3-small.txt",
 ]
 
 
@@ -85,18 +93,36 @@ def _req(url, method="GET"):
         return None, "", ""
 
 
+def _is_auth(path):
+    return ("login" in path or "auth" in path) and ("/rest/" in path or "/api/" in path)
+
+
+def _add(surface, seen, method, path, params, status=200, ctype=""):
+    """Add/merge an endpoint. Dedups by (method, path); merges new params."""
+    key = (method, path)
+    if key in seen:
+        for e in surface.endpoints:
+            if e.method == method and e.path == path:
+                e.params = list(dict.fromkeys(e.params + list(params)))
+        return
+    seen.add(key)
+    surface.endpoints.append(Endpoint(
+        method, path, status, list(dict.fromkeys(params)),
+        id_in_path=(bool(_ID_RE.search(path)) and status in (200, 401, 403)),
+        is_auth=_is_auth(path), ctype=ctype))
+
+
+# ---- port / base discovery (nmap) -----------------------------------------
+
 def _nmap_web_ports(host, verbose):
-    """nmap -sV over common web ports; return [(port, service), ...] that are open."""
     if shutil.which("nmap") is None:
-        if verbose:
-            print("[recon] nmap not installed; falling back to HTTP probe")
+        if verbose: print("[recon] nmap not installed; falling back to HTTP probe")
         return []
     try:
         p = subprocess.run(["nmap", "-sV", "--open", "-p", _NMAP_PORTS, host],
                            capture_output=True, text=True, timeout=180)
     except Exception as e:
-        if verbose:
-            print(f"[recon] nmap failed ({type(e).__name__}); falling back to HTTP probe")
+        if verbose: print(f"[recon] nmap failed ({type(e).__name__}); HTTP probe")
         return []
     ports = []
     for line in p.stdout.splitlines():
@@ -119,12 +145,13 @@ def _discover_bases(host, verbose):
             bases.append(b)
     if bases:
         return bases
-    # fallback: probe common ports over HTTP directly
     for b in (f"http://{host}:3000", f"http://{host}", f"http://{host}:8080", f"https://{host}"):
         if _req(b + "/")[0] is not None:
             return [b]
     return []
 
+
+# ---- baseline mapping (seed paths + swagger + forms) ----------------------
 
 def _query_params(path):
     if "?" not in path:
@@ -142,10 +169,7 @@ def _parse_openapi(body):
                 if m.upper() not in ("GET", "POST", "PUT", "DELETE"):
                     continue
                 params = [pr.get("name") for pr in meta.get("parameters", []) if pr.get("name")]
-                out.append(Endpoint(m.upper(), p, 200, params,
-                                    id_in_path=bool(_ID_RE.search(p)),
-                                    is_auth=(("login" in p or "auth" in p)
-                                             and ("/rest/" in p or "/api/" in p))))
+                out.append((m.upper(), p, params))
     except Exception:
         pass
     return out
@@ -157,55 +181,133 @@ def _map_base(base, surface, seen):
         status, ctype, body = _req(base + raw)
         if status is None or status == 404:
             continue
-        if ("GET", path) in seen:
-            continue
-        seen.add(("GET", path))
-
-        ep = Endpoint("GET", path, status, list(params),
-                      id_in_path=(bool(_ID_RE.search(path)) and status in (200, 401, 403)),
-                      is_auth=(("login" in path or "auth" in path)
-                               and ("/rest/" in path or "/api/" in path)),
-                      ctype=ctype)
-
+        add_params = list(params)
         if "html" in ctype.lower() and body:
             fp = _FormParser()
             try: fp.feed(body)
             except Exception: pass
-            ep.params = list(dict.fromkeys(ep.params + fp.inputs))
-
+            add_params = list(dict.fromkeys(add_params + fp.inputs))
         if "json" in ctype.lower() and ('"paths"' in body or '"swagger"' in body or '"openapi"' in body):
-            for e2 in _parse_openapi(body):
-                if (e2.method, e2.path) not in seen:
-                    seen.add((e2.method, e2.path)); surface.endpoints.append(e2)
-
-        if not ep.params:
+            for m, p, prs in _parse_openapi(body):
+                _add(surface, seen, m, p, prs)
+        if not add_params:
             if "search" in path:
-                ep.params = ["q"]
-            elif ep.is_auth:
-                ep.params = ["email", "password"]
-
-        surface.endpoints.append(ep)
+                add_params = ["q"]
+            elif _is_auth(path):
+                add_params = ["email", "password"]
+        _add(surface, seen, "GET", path, add_params, status, ctype)
 
 
 def _probe_login(base, surface, seen):
-    """POST-probe known API login paths. Accept only auth-like responses
-    (200/400/401/403/422); a 5xx means the route errors or doesn't exist."""
     for lp in ("/rest/user/login", "/api/users/login"):
         if any(e.path == lp for e in surface.endpoints):
             continue
         st, ct, _ = _req(base + lp, method="POST")
         if st in (200, 400, 401, 403, 422):
-            surface.endpoints.append(
-                Endpoint("POST", lp, st, ["email", "password"], is_auth=True, ctype=ct))
-            seen.add(("POST", lp))
+            _add(surface, seen, "POST", lp, ["email", "password"], st, ct)
+            for e in surface.endpoints:
+                if e.path == lp:
+                    e.is_auth = True
+
+
+# ---- real discovery (katana / ffuf / arjun) -------------------------------
+
+def _crawl_katana(base, surface, seen, verbose):
+    if shutil.which("katana") is None:
+        if verbose: print("[recon] katana not installed; skipping crawl")
+        return
+    try:
+        p = subprocess.run(["katana", "-u", base, "-d", "2", "-jc", "-silent", "-timeout", "10"],
+                           capture_output=True, text=True, timeout=150)
+    except Exception as e:
+        if verbose: print(f"[recon] katana failed ({type(e).__name__})")
+        return
+    n = 0
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith(base):
+            continue
+        u = urllib.parse.urlparse(line)
+        path = u.path or "/"
+        params = [kv.split("=", 1)[0] for kv in u.query.split("&") if kv]
+        _add(surface, seen, "GET", path, params)
+        n += 1
+    if verbose: print(f"[recon] katana crawled {n} url(s)")
+
+
+def _wordlist():
+    for w in _WORDLISTS:
+        if os.path.exists(w):
+            return w
+    return None
+
+
+def _ffuf_discover(base, surface, seen, verbose):
+    if shutil.which("ffuf") is None:
+        if verbose: print("[recon] ffuf not installed; skipping content discovery")
+        return
+    wl = _wordlist()
+    if not wl:
+        if verbose: print("[recon] no wordlist found; skipping ffuf")
+        return
+    out = "/tmp/ffuf_recon.json"
+    try:
+        subprocess.run(["ffuf", "-u", f"{base}/FUZZ", "-w", wl, "-ac",
+                        "-mc", "200,204,301,302,307,401,403,405", "-t", "40",
+                        "-of", "json", "-o", out, "-s"],
+                       capture_output=True, text=True, timeout=180)
+        data = json.loads(open(out).read())
+    except Exception as e:
+        if verbose: print(f"[recon] ffuf skipped ({type(e).__name__})")
+        return
+    n = 0
+    for r in data.get("results", []):
+        fuzz = r.get("input", {}).get("FUZZ", "")
+        if not fuzz:
+            continue
+        status = r.get("status", 200)
+        ctype = (r.get("content-type") or "").lower()
+        if status == 200 and "html" in ctype:
+            continue                       # SPA catch-all shell, not a real endpoint
+        _add(surface, seen, "GET", "/" + fuzz.lstrip("/"), [], status, ctype)
+        n += 1
+    if verbose: print(f"[recon] ffuf found {n} path(s)")
+
+def _arjun_found(data):
+    out = []
+    if isinstance(data, dict):
+        for v in data.values():
+            if isinstance(v, list):
+                out += [x for x in v if isinstance(x, str)]
+            elif isinstance(v, dict) and isinstance(v.get("params"), list):
+                out += [x for x in v["params"] if isinstance(x, str)]
+    return out
+
+
+def _arjun_params(base, surface, verbose, max_targets=4):
+    if shutil.which("arjun") is None:
+        if verbose: print("[recon] arjun not installed; skipping param mining")
+        return
+    targets = [e for e in surface.endpoints
+               if e.method == "GET" and not e.params and e.status == 200
+               and ("/rest/" in e.path or "/api/" in e.path or "search" in e.path)][:max_targets]
+    for e in targets:
+        try:
+            subprocess.run(["arjun", "-u", base + e.path, "-oJ", "/tmp/arjun.json", "-q"],
+                           capture_output=True, text=True, timeout=120)
+            found = _arjun_found(json.loads(open("/tmp/arjun.json").read()))
+            if found:
+                e.params = list(dict.fromkeys(e.params + found))
+                if verbose: print(f"[recon] arjun: {e.path} params={found}")
+        except Exception:
+            continue
 
 
 def recon(target, scope=None, verbose=True):
     host = _host_of(target)
     bases = _discover_bases(host, verbose)
     if not bases:
-        if verbose:
-            print(f"[recon] target {host} unreachable on any web port")
+        if verbose: print(f"[recon] target {host} unreachable on any web port")
         return Surface(base=target)
 
     primary = next((b for b in bases if b.endswith(":3000")), bases[0])
@@ -221,8 +323,11 @@ def recon(target, scope=None, verbose=True):
 
     surface = Surface(base=primary)
     seen = set()
-    _map_base(primary, surface, seen)
+    _map_base(primary, surface, seen)          # seed + swagger + forms baseline
     _probe_login(primary, surface, seen)
+    _crawl_katana(primary, surface, seen, verbose)   # real crawl
+    _ffuf_discover(primary, surface, seen, verbose)  # content discovery
+    _arjun_params(primary, surface, verbose)         # param mining
     if verbose:
         print("[recon]\n" + surface.summary())
     return surface
