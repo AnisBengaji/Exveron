@@ -1,0 +1,31 @@
+# virtualenv
+.venv/
+venv/
+
+# python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# built vector store (regenerate with: python rag_cli.py index ...)
+chroma/
+chroma_db/
+*.chroma
+*.sqlite3
+
+# corpus / knowledge base (large; see note below)
+docs/
+corpus/
+
+# run outputs & scratch
+findings.json
+assessment.md
+*.log
+
+# secrets
+.env
+rag_index.json
+
+.venv/
+chroma_db/
+rag_index.json

@@ -1,0 +1,5 @@
+SQL injection in the login form, username parameter. Payload ' OR '1'='1 returned an admin session without valid credentials. Confirmed on https://target/login.
+
+XXE in the /upload endpoint that parses XML. An external entity pointing at file:///etc/passwd returned the file contents in the response.
+
+IDOR on GET /api/invoice/{id} - changing the id to another user's number returned their invoice. No authorization check on the object.

@@ -1,0 +1,161 @@
+"""Independent verification — 'no exploit, no report'. Class-aware and
+deterministic wherever possible; the LLM judge is only a strict backstop."""
+from __future__ import annotations
+
+import base64
+import json
+import re
+
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_SQLERR = re.compile(
+    r"(SQLITE_ERROR|incomplete input|unrecognized token|SQL syntax|SQLSTATE|"
+    r"ORA-\d{4}|you have an error in your sql|sqlite3\.\w+Error|"
+    r'near "[^"]*": syntax error)', re.I)
+_OWNER_KEYS = ("UserId", "userId", "ownerId", "user_id", "owner")
+
+
+def _ok(method, reason):
+    return {"verified": True, "method": method, "reason": reason}
+
+
+def _no(method, reason):
+    return {"verified": False, "method": method, "reason": reason}
+
+
+def _evidence(log):
+    return "\n".join(e.get("output", "") for e in log.get("events", [])
+                     if e.get("kind") == "tool" and e.get("ok"))
+
+
+def _decode_jwt(tok):
+    try:
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return None
+
+
+def _role_of(payload):
+    if not isinstance(payload, dict):
+        return None
+    if "role" in payload:
+        return payload["role"]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return data.get("role")
+    return None
+
+
+def _server_responded(log):
+    for e in log.get("events", []):
+        if e.get("kind") == "tool" and e.get("ok") and "HTTP " in (e.get("output") or ""):
+            return True
+    return False
+
+
+def _sqlmap_confirmed(ev):
+    low = ev.lower()
+    return "injection point" in low or ("parameter:" in low and "payload:" in low)
+
+
+def _xss_reflected(ev):
+    return ("<script>alert(1)</script>" in ev) or ("<iframe src=javascript" in ev)
+
+
+def _find_owner(obj):
+    if isinstance(obj, dict):
+        for k in _OWNER_KEYS:
+            if k in obj:
+                return obj[k]
+        for v in obj.values():
+            r = _find_owner(v)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_owner(v)
+            if r is not None:
+                return r
+    return None
+
+
+def _idor_hit(log, actor_id):
+    """A 200 response whose resource is owned by a different user than actor_id."""
+    if actor_id is None:
+        return None
+    for e in log.get("events", []):
+        if e.get("kind") != "tool" or not e.get("ok"):
+            continue
+        out = e.get("output", "")
+        if "HTTP 200" not in out or "\n" not in out:
+            continue
+        try:
+            owner = _find_owner(json.loads(out.split("\n", 1)[1]))
+        except Exception:
+            continue
+        if owner is not None and str(owner) != str(actor_id):
+            return f"accessed resource owned by user {owner} as user {actor_id} (HTTP 200)"
+    return None
+
+
+def _llm_judge(llm, objective, ev):
+    prompt = (
+        "You are a STRICT security-finding validator. Decide ONLY from the EVIDENCE "
+        "whether the objective was concretely achieved on the live target.\n"
+        "Rules:\n"
+        "- Default to NOT verified. Verify ONLY on direct, positive proof in the evidence.\n"
+        "- Connection errors, closed ports, timeouts, 'unreachable', or no response body => NOT verified.\n"
+        "- 'likely', guesses, or errors that merely hint at a possibility => NOT verified.\n\n"
+        f"OBJECTIVE:\n{objective}\n\nEVIDENCE:\n{ev[:6000]}\n\n"
+        'Reply with ONLY JSON: {"verified": true|false, "reason": "<one sentence>"}'
+    )
+    text, _ = llm.complete_json([{"role": "user", "content": prompt}])
+    try:
+        d = json.loads(text)
+        return _ok("llm-judge", d.get("reason", "")) if d.get("verified") \
+            else _no("llm-judge", d.get("reason", "no concrete proof"))
+    except Exception:
+        return _no("llm-judge", "validator response unparseable; defaulting to not verified")
+
+
+def validate(log, llm=None, want_role="admin", vuln_class=None, actor_id=None):
+    ev = _evidence(log)
+    objective = log.get("objective", "")
+
+    if vuln_class in ("auth", None):
+        for m in _JWT.finditer(ev):
+            role = _role_of(_decode_jwt(m.group(0)))
+            if role and (want_role in (None, "any") or role == want_role):
+                return _ok("jwt-decode", f"captured JWT decodes to role='{role}'")
+        if vuln_class == "auth":
+            return _no("jwt-decode", "no JWT with the required role was captured")
+
+    if vuln_class == "sqli":
+        if _sqlmap_confirmed(ev):
+            return _ok("sqlmap", "sqlmap identified an injection point")
+        m = _SQLERR.search(ev)
+        if m:
+            return _ok("sql-error", f"database error in response: {m.group(0)!r}")
+        return _no("sql-error", "no SQL error or sqlmap confirmation observed")
+
+    if vuln_class == "xss":
+        if _xss_reflected(ev):
+            return _ok("reflection", "payload reflected unescaped in response body")
+        return _no("reflection", "payload not found unescaped in any response body")
+
+    if vuln_class == "idor":
+        hit = _idor_hit(log, actor_id)
+        if hit:
+            return _ok("idor-ownercheck", hit)
+        if not _server_responded(log):
+            return _no("no-contact", "no HTTP response from target; cannot verify")
+        if llm is not None and ev.strip():
+            return _llm_judge(llm, objective, ev)
+        return _no("idor", "no resource owned by another user was observed")
+
+    if not _server_responded(log):
+        return _no("no-contact", "no HTTP response from target; cannot verify")
+    if llm is not None and ev.strip():
+        return _llm_judge(llm, objective, ev)
+    return _no("none", "no verifier available")
