@@ -46,3 +46,20 @@ def ssti_eval(payload, s):
     # the arithmetic result must be present AND not merely the raw payload reflected
     return _SSTI_RESULT in s and payload not in s
 
+
+# ---- data exposure --------------------------------------------------------
+# credential/PII field names that should never appear in a normal API response
+_SENSITIVE_KEYS = ("password", "passwd", "pwd", "pass_hash", "password_hash",
+                    "hash", "ssn", "creditcard", "credit_card", "card_number", "cvv")
+_SENS_RE = re.compile(r'"(?:' + "|".join(_SENSITIVE_KEYS) + r')"\s*:\s*"?[^",}\s]', re.I)
+
+def data_exposure(s):
+    """Count credential/PII fields present in a response body (0 = none)."""
+    return len(_SENS_RE.findall(s or ""))
+
+
+# ---- mass assignment ------------------------------------------------------
+# privileged fields an attacker injects into a create/update body
+MASS_FIELDS = {"admin": True, "role": "admin", "isAdmin": True, "is_admin": True,
+               "is_staff": True, "verified": True, "email_verified": True}
+

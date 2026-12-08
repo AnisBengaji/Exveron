@@ -14,7 +14,7 @@ from . import memory, payloads as P
 from .loop import run as agent_run
 
 ESCALATE = ("auth", "sqli", "xss")
-DETERMINISTIC = ("idor", "ci", "lfi", "ssti")
+DETERMINISTIC = ("idor", "ci", "lfi", "ssti", "dataexp", "massassign")
 
 
 class PBState(TypedDict, total=False):
@@ -223,6 +223,52 @@ def build_playbook(tools, llm, scope, verbose=True, deep=False):
     def pb_ssti(state):
         return _run_payloads("ssti", state, _dedup(memory.recall("ssti") + P.SSTI))
 
+    def pb_dataexp(state):
+        url = state["base"] + state["path"]
+        res = tools.dispatch("http", {"url": url, "method": state.get("method", "GET")})
+        if verbose:
+            print("    [dataexp] GET -> validator scans response for credential/PII fields")
+        return {"events": [_mk("http", res)], "steps": 1, "done": True}
+
+    def pb_massassign(state):
+        import time
+        uname = "exv_ma_%d" % (int(time.time()) % 1000000)
+        base = state["base"]
+        url = base + state["path"]
+        body = dict({"username": uname, "user": uname, "email": uname + "@lab.local",
+                     "password": "Passw0rd!123"}, **P.MASS_FIELDS)
+        evs = [{"kind": "tool", "name": "massassign", "ok": True,
+                "output": f"MASSASSIGN-USER={uname}", "meta": {}}]
+        r1 = tools.dispatch("http", {"url": url, "method": state.get("method", "POST"),
+                                     "data": body, "json": True})
+        evs.append(_mk("http", r1))   # the register response itself may echo the object
+        # Re-read our new account to see if the privileged field stuck. Derive the
+        # candidate locations generically from the create path (no app-specific
+        # endpoints): the collection it belongs to, that collection's common
+        # debug/listing convention, and the per-user resource.
+        path = state["path"]
+        low = path.lower()
+        coll = path
+        for verb in ("/register", "/signup", "/sign-up", "/create", "/new", "/add"):
+            if low.endswith(verb):
+                coll = path[:-len(verb)]
+                break
+        parent = path.rsplit("/", 1)[0] or ""
+        probes, seen = [], set()
+        for c in (coll, parent):
+            c = (c or "").rstrip("/")
+            for pr in (c or "/", c + "/_debug", c + "/debug", c + "/" + uname):
+                if pr and pr not in seen:
+                    seen.add(pr)
+                    probes.append(pr)
+        for probe in probes:
+            rp = tools.dispatch("http", {"url": base + probe, "method": "GET"})
+            evs.append(_mk("http", rp))
+        if verbose:
+            print(f"    [massassign] registered {uname} with privileged fields; "
+                  "validator checks if it was granted")
+        return {"events": evs, "steps": len(evs), "done": True}
+
     def pb_idor(state):
         url = state["base"] + state["path"]; tok = state.get("token")
         res = tools.dispatch("http", {"url": url, "method": "GET",
@@ -297,17 +343,20 @@ def build_playbook(tools, llm, scope, verbose=True, deep=False):
     g.add_node("lfi", pb_lfi)
     g.add_node("ssti", pb_ssti)
     g.add_node("idor", pb_idor)
+    g.add_node("dataexp", pb_dataexp)
+    g.add_node("massassign", pb_massassign)
     g.add_node("reflect", reflect)
     g.add_node("agent", agent_fallback)
 
     g.add_conditional_edges(START, route, {
         "auth": "auth", "sqli": "sqli", "xss": "xss",
-        "ci": "ci", "lfi": "lfi", "ssti": "ssti", "idor": "idor", "agent": "agent",
+        "ci": "ci", "lfi": "lfi", "ssti": "ssti", "idor": "idor",
+        "dataexp": "dataexp", "massassign": "massassign", "agent": "agent",
     })
     for n in ESCALATE:
         g.add_conditional_edges(n, after_pb, {"end": END, "reflect": "reflect"})
     g.add_conditional_edges("reflect", after_reflect, {"end": END, "agent": "agent"})
-    for n in ("ci", "lfi", "ssti", "idor", "agent"):
+    for n in ("ci", "lfi", "ssti", "idor", "dataexp", "massassign", "agent"):
         g.add_edge(n, END)
     return g.compile()
 

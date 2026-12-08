@@ -6,9 +6,11 @@ from __future__ import annotations
 from agent.recon import Surface
 
 _SEV = {"auth": "critical", "sqli": "high", "idor": "high", "xss": "medium",
-        "ci": "critical", "lfi": "high", "ssti": "critical"}
+        "ci": "critical", "lfi": "high", "ssti": "critical",
+        "dataexp": "high", "massassign": "high"}
 # auth first (captures a token), idor next, then injection classes
-_ORDER = {"auth": 0, "idor": 1, "sqli": 2, "ci": 3, "lfi": 4, "ssti": 5, "xss": 6}
+_ORDER = {"auth": 0, "idor": 1, "dataexp": 2, "massassign": 3,
+          "sqli": 4, "ci": 5, "lfi": 6, "ssti": 7, "xss": 8}
 
 
 def _auth_obj(base, e):
@@ -43,6 +45,15 @@ def _ssti_obj(base, e, param):
             f"{base}{e.path} for server-side template injection. Inject an arithmetic "
             "expression and report whether it is evaluated in the response.")
 
+def _dataexp_obj(base, e):
+    return (f"Target base URL: {base}\nCheck whether {e.method} {base}{e.path} exposes "
+            "sensitive data (credentials / PII) of users in its response.")
+
+def _massassign_obj(base, e):
+    return (f"Target base URL: {base}\nAttempt mass assignment on {e.method} {base}{e.path}: "
+            "submit extra privileged fields (admin/role) and check whether the created/updated "
+            "object is granted them.")
+
 def _idor_obj(base, e):
     return (f"Target base URL: {base}\nYou have a valid auth token below. Use it in the "
             f"Authorization header (Bearer <token>) to request {e.method} {base}{e.path} "
@@ -67,6 +78,13 @@ def plan_from_surface(surface: Surface, max_steps: int = 16) -> list[dict]:
             add("auth", e, _auth_obj(base, e), title=f"Auth bypass on {e.path}")
         if e.id_in_path:
             add("idor", e, _idor_obj(base, e), title=f"IDOR on {e.path}")
+        pl = e.path.lower()
+        if e.method == "GET" and any(k in pl for k in
+                                     ("user", "debug", "account", "admin", "export", "dump")):
+            add("dataexp", e, _dataexp_obj(base, e), title=f"Sensitive data exposure on {e.path}")
+        if e.method in ("POST", "PUT") and any(k in pl for k in
+                                               ("register", "signup", "sign-up", "user", "account")):
+            add("massassign", e, _massassign_obj(base, e), title=f"Mass assignment on {e.path}")
         for param in e.params:
             if e.is_auth:
                 continue

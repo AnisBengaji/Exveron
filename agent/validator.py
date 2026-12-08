@@ -107,6 +107,56 @@ def _idor_hit(log, actor_id):
     return None
 
 
+_SENS_RE = re.compile(
+    r'"(?:password|passwd|pwd|pass_hash|password_hash|hash|ssn|creditcard|'
+    r'credit_card|card_number|cvv)"\s*:\s*"?[^",}\s]', re.I)
+
+
+def _is_privileged(obj):
+    if not isinstance(obj, dict):
+        return False
+    for k in ("admin", "isAdmin", "is_admin", "is_staff"):
+        if obj.get(k) in (True, 1, "true", "True", "1"):
+            return True
+    return str(obj.get("role", "")).lower() in ("admin", "administrator")
+
+
+def _find_user(obj, uname):
+    if isinstance(obj, dict):
+        if uname and str(obj.get("username") or obj.get("user") or "") == uname:
+            return obj
+        for v in obj.values():
+            r = _find_user(v, uname)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_user(v, uname)
+            if r is not None:
+                return r
+    return None
+
+
+def _massassign_hit(log, uname):
+    """True only if the user WE created shows a privileged attribute — ties the
+    proof to our injected account so a pre-existing admin can't false-positive."""
+    if not uname:
+        return None
+    for e in log.get("events", []):
+        if e.get("kind") != "tool" or not e.get("ok"):
+            continue
+        out = e.get("output", "")
+        body = out.split("\n", 1)[1] if "\n" in out else out
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+        obj = _find_user(data, uname)
+        if obj is not None and _is_privileged(obj):
+            return f"account '{uname}' we created holds a privileged attribute (admin/role) via mass assignment"
+    return None
+
+
 def _llm_judge(llm, objective, ev):
     prompt = (
         "You are a STRICT security-finding validator. Decide ONLY from the EVIDENCE "
@@ -169,6 +219,19 @@ def validate(log, llm=None, want_role="admin", vuln_class=None, actor_id=None):
         if _SSTI_RESULT in ev:
             return _ok("ssti-eval", "injected template expression was evaluated (1337*31337)")
         return _no("ssti-eval", "template expression was not evaluated")
+
+    if vuln_class == "dataexp":
+        n = len(_SENS_RE.findall(ev))
+        if n:
+            return _ok("data-exposure", f"response exposes {n} credential/PII field(s)")
+        return _no("data-exposure", "no credential/PII fields found in the response")
+
+    if vuln_class == "massassign":
+        m = re.search(r"MASSASSIGN-USER=(\S+)", ev)
+        hit = _massassign_hit(log, m.group(1) if m else None)
+        if hit:
+            return _ok("mass-assignment", hit)
+        return _no("mass-assignment", "injected privileged field was not granted to our account")
 
     if vuln_class == "idor":
         hit = _idor_hit(log, actor_id)

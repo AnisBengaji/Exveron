@@ -121,6 +121,29 @@ CLASS_INFO = {
         "remediation": ("Disable legacy protocols/ciphers; prefer TLS 1.2+ with forward-secrecy suites; "
                         "keep certificates valid and strong."),
     },
+    "dataexp": {
+        "name": "Sensitive data exposure",
+        "owasp": ("A01:2021", "Broken Access Control"),
+        "cwe": ("CWE-200", "Exposure of Sensitive Information to an Unauthorized Actor"),
+        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "cvss_score": 7.5,
+        "atlas": None,
+        "impact": "An endpoint returns other users' credentials or PII, enabling account takeover and a privacy breach.",
+        "remediation": ("Return only the requesting user's own data; strip password/secret/PII "
+                        "fields from serializers; enforce per-object authorization; remove debug "
+                        "endpoints from production."),
+    },
+    "massassign": {
+        "name": "Mass assignment",
+        "owasp": ("A08:2021", "Software and Data Integrity Failures"),
+        "cwe": ("CWE-915", "Improperly Controlled Modification of Dynamically-Determined Object Attributes"),
+        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+        "cvss_score": 8.1,
+        "atlas": None,
+        "impact": "A client can set privileged attributes (e.g. admin/role) during create or update, escalating privilege.",
+        "remediation": ("Bind only an explicit allow-list of fields from request input; never mass-bind "
+                        "a request body to a model; set privileged attributes server-side only."),
+    },
     "misc": {
         "name": "Security misconfiguration / exposure",
         "owasp": ("A05:2021", "Security Misconfiguration"),
