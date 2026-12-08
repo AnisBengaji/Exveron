@@ -11,6 +11,9 @@ _SQLERR = re.compile(
     r"(SQLITE_ERROR|incomplete input|unrecognized token|SQL syntax|SQLSTATE|"
     r"ORA-\d{4}|you have an error in your sql|sqlite3\.\w+Error|"
     r'near "[^"]*": syntax error)', re.I)
+_CMD_RE = re.compile(r"uid=\d+\([^)]+\)\s+gid=\d+")    # output of `id`
+_LFI_RE = re.compile(r"root:.*?:0:0:")                 # /etc/passwd signature
+_SSTI_RESULT = "41890969"                             # 1337 * 31337
 _OWNER_KEYS = ("UserId", "userId", "ownerId", "user_id", "owner")
 
 
@@ -60,6 +63,12 @@ def _sqlmap_confirmed(ev):
 
 
 def _xss_reflected(ev):
+    # reflection only counts as XSS in an HTML response — echoing a payload inside a
+    # JSON body (as APIs do) is not executable and must NOT verify. Non-HTML XSS is
+    # only confirmed by real browser execution (BROWSER-XSS-FIRED), checked above.
+    low = ev.lower()
+    if not ("<html" in low or "<!doctype" in low or "<body" in low or "text/html" in low):
+        return False
     return ("<script>alert(1)</script>" in ev) or ("<iframe src=javascript" in ev)
 
 
@@ -81,7 +90,6 @@ def _find_owner(obj):
 
 
 def _idor_hit(log, actor_id):
-    """A 200 response whose resource is owned by a different user than actor_id."""
     if actor_id is None:
         return None
     for e in log.get("events", []):
@@ -140,9 +148,27 @@ def validate(log, llm=None, want_role="admin", vuln_class=None, actor_id=None):
         return _no("sql-error", "no SQL error or sqlmap confirmation observed")
 
     if vuln_class == "xss":
+        if "BROWSER-XSS-FIRED" in ev:
+            return _ok("browser-exec", "payload executed in a real browser (dialog fired)")
         if _xss_reflected(ev):
             return _ok("reflection", "payload reflected unescaped in response body")
-        return _no("reflection", "payload not found unescaped in any response body")
+        return _no("reflection", "no server reflection and no browser execution")
+
+    if vuln_class == "ci":
+        m = _CMD_RE.search(ev)
+        if m:
+            return _ok("cmd-exec", f"command output in response: {m.group(0)!r}")
+        return _no("cmd-exec", "no command output observed")
+
+    if vuln_class == "lfi":
+        if _LFI_RE.search(ev):
+            return _ok("file-read", "/etc/passwd contents present in response")
+        return _no("file-read", "no sensitive file contents observed")
+
+    if vuln_class == "ssti":
+        if _SSTI_RESULT in ev:
+            return _ok("ssti-eval", "injected template expression was evaluated (1337*31337)")
+        return _no("ssti-eval", "template expression was not evaluated")
 
     if vuln_class == "idor":
         hit = _idor_hit(log, actor_id)
@@ -159,3 +185,4 @@ def validate(log, llm=None, want_role="admin", vuln_class=None, actor_id=None):
     if llm is not None and ev.strip():
         return _llm_judge(llm, objective, ev)
     return _no("none", "no verifier available")
+

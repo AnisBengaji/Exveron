@@ -29,6 +29,9 @@ _SEED_PATHS = [
     "/rest/products", "/rest/basket/1", "/api/baskets/1", "/ftp",
     "/metrics", "/admin", "/rest/admin/application-version",
     "/.well-known/security.txt",
+    # common OpenAPI / Swagger spec locations (API targets)
+    "/openapi.json", "/openapi", "/swagger/v1/swagger.json",
+    "/v3/api-docs", "/v2/api-docs", "/api/openapi.json", "/api/swagger.json",
 ]
 
 _WORDLISTS = [
@@ -86,7 +89,8 @@ def _req(url, method="GET"):
     try:
         r = urllib.request.Request(url, method=method, headers=_UA)
         with urllib.request.urlopen(r, timeout=_TIMEOUT) as resp:
-            return resp.status, resp.headers.get("Content-Type", ""), resp.read(20000).decode("utf-8", "replace")
+            # read enough to hold a full OpenAPI/Swagger spec (was 20 KB -> truncated specs)
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read(1_000_000).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, (e.headers.get("Content-Type", "") if e.headers else ""), ""
     except Exception:
@@ -94,7 +98,11 @@ def _req(url, method="GET"):
 
 
 def _is_auth(path):
-    return ("login" in path or "auth" in path) and ("/rest/" in path or "/api/" in path)
+    # a login/auth endpoint anywhere, not only under /rest/ or /api/ (that was
+    # Juice-Shop-shaped and missed APIs like /users/v1/login)
+    p = (path or "").lower()
+    return any(k in p for k in ("login", "signin", "sign-in", "authenticate",
+                                "session", "oauth")) or p.endswith("/auth")
 
 
 def _add(surface, seen, method, path, params, status=200, ctype=""):
@@ -160,16 +168,40 @@ def _query_params(path):
     return [kv.split("=", 1)[0] for kv in q.split("&") if kv], p
 
 
+def _resolve_props(schema, components):
+    """Property names from a schema, resolving a one-level $ref into components."""
+    if not isinstance(schema, dict):
+        return []
+    if "$ref" in schema:
+        name = str(schema["$ref"]).split("/")[-1]
+        schema = components.get(name, {})
+    return list((schema.get("properties") or {}).keys())
+
+
+def _body_fields(meta, components):
+    """Request-body JSON field names (e.g. a login's username/password)."""
+    content = (meta.get("requestBody") or {}).get("content", {})
+    for media in content.values():
+        props = _resolve_props(media.get("schema", {}), components)
+        if props:
+            return props
+    return []
+
+
 def _parse_openapi(body):
     out = []
     try:
         spec = json.loads(body)
+        components = (spec.get("components") or {}).get("schemas", {})
         for p, methods in spec.get("paths", {}).items():
+            if not isinstance(methods, dict):
+                continue
             for m, meta in methods.items():
-                if m.upper() not in ("GET", "POST", "PUT", "DELETE"):
+                if m.upper() not in ("GET", "POST", "PUT", "DELETE") or not isinstance(meta, dict):
                     continue
                 params = [pr.get("name") for pr in meta.get("parameters", []) if pr.get("name")]
-                out.append((m.upper(), p, params))
+                params += _body_fields(meta, components)      # POST/PUT body fields
+                out.append((m.upper(), p, list(dict.fromkeys(params))))
     except Exception:
         pass
     return out
@@ -199,7 +231,7 @@ def _map_base(base, surface, seen):
 
 
 def _probe_login(base, surface, seen):
-    for lp in ("/rest/user/login", "/api/users/login"):
+    for lp in ("/rest/user/login", "/api/users/login", "/users/v1/login", "/api/login"):
         if any(e.path == lp for e in surface.endpoints):
             continue
         st, ct, _ = _req(base + lp, method="POST")
@@ -303,14 +335,24 @@ def _arjun_params(base, surface, verbose, max_targets=4):
             continue
 
 
-def recon(target, scope=None, verbose=True):
+def recon(target, scope=None, verbose=True, base=None):
+    """Map the target's surface. If `base` is given (e.g. http://localhost:5000),
+    recon assesses exactly that service instead of auto-picking a port — so you
+    can target one app among several running on the same host."""
     host = _host_of(target)
-    bases = _discover_bases(host, verbose)
-    if not bases:
-        if verbose: print(f"[recon] target {host} unreachable on any web port")
-        return Surface(base=target)
+    if base:
+        primary = base.rstrip("/")
+        if _req(primary + "/")[0] is None:
+            if verbose: print(f"[recon] provided base {primary} unreachable")
+            return Surface(base=primary)
+        bases = [primary]
+    else:
+        bases = _discover_bases(host, verbose)
+        if not bases:
+            if verbose: print(f"[recon] target {host} unreachable on any web port")
+            return Surface(base=target)
+        primary = next((b for b in bases if b.endswith(":3000")), bases[0])
 
-    primary = next((b for b in bases if b.endswith(":3000")), bases[0])
     if verbose and len(bases) > 1:
         print(f"[recon] web services: {bases}  -> mapping {primary}")
 
@@ -331,3 +373,4 @@ def recon(target, scope=None, verbose=True):
     if verbose:
         print("[recon]\n" + surface.summary())
     return surface
+

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from .findings import Finding, FindingsStore
 from .identity import ensure_lowpriv_session
+from .planner import _idor_obj
 from .playbook import build_playbook, run_objective
 from .validator import validate, _evidence
 
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_REAL_ID = re.compile(r"/[A-Za-z][\w-]*/\d+(?:/|$)")
 
 
 @dataclass
@@ -39,39 +42,38 @@ def _derive_base(plan, target):
 
 
 def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
-                   base=None, graph=None, verbose=True):
+                   base=None, graph=None, verbose=True,
+                   pro=False, pro_select=None, pro_extra=None,
+                   pro_approve=None, pro_allow_aggressive=False,
+                   creds=None, login_url=None, deep=False):
     store = FindingsStore(store_path)
     base = base or _derive_base(plan, target)
-    pb = build_playbook(tools, llm, scope, verbose=verbose)
-    lp_token = lp_uid = None
-    lp_tried = False
+    pb = build_playbook(tools, llm, scope, verbose=verbose, deep=deep)
     summary = []
+    session = {"lp_token": None, "lp_uid": None, "lp_tried": False}
 
-    for step in plan:
+    # persist the reasoned plan as hypotheses (coverage + cross-run memory)
+    if graph is not None and getattr(graph, "ok", False):
+        graph.add_tests(str(target), plan)
+
+    def ensure_lowpriv():
+        if not session["lp_tried"]:
+            if creds:
+                from .login import login_with_creds
+                tok, uid, _role = login_with_creds(tools, base, creds, login_url, verbose)
+                session["lp_token"], session["lp_uid"] = tok, uid
+            else:
+                session["lp_token"], session["lp_uid"] = ensure_lowpriv_session(base, verbose)
+            session["lp_tried"] = True
+        return session["lp_token"], session["lp_uid"]
+
+    def process_step(step, pb_token, actor):
         vc = step["vuln_class"]
-        actor = None
-        pb_token = None
-
-        if vc == "idor":
-            if not lp_tried:
-                lp_token, lp_uid = ensure_lowpriv_session(base, verbose)
-                lp_tried = True
-            if not lp_token:
-                if verbose:
-                    print(f"\n=== {vc.upper()} :: {step['endpoint']} ===")
-                    print("  (skipped: low-priv session unavailable)")
-                summary.append((vc, step["endpoint"], None, False))
-                continue
-            pb_token, actor = lp_token, lp_uid
-
-        if verbose:
-            print(f"\n=== {vc.upper()} :: {step['endpoint']} ===")
         log = run_objective(pb, step, base, pb_token, target)
         log["objective"] = step["objective"].replace("{token}", pb_token or "")
         claimed = log.get("success", False)
         v = _norm(validate(log, llm, want_role=step.get("want_role", "admin"),
                            vuln_class=vc, actor_id=actor))
-
         if v.verified:
             added = store.add(Finding(
                 vuln_class=vc, target=str(target), endpoint=step["endpoint"],
@@ -86,11 +88,72 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
                     "vuln_class": vc, "severity": step.get("severity", "medium"),
                     "endpoint": step["endpoint"], "method": v.method,
                     "title": step.get("title", "")})
+                # record the capability an auth bypass grants, for chaining
+                if vc == "auth":
+                    graph.add_capability(
+                        str(target), "admin-token", detail=v.detail,
+                        identity={"role": step.get("want_role", "admin"), "uid": ""},
+                        from_finding=f"{vc}|{step['endpoint']}")
             if verbose:
                 print(f"  -> VERIFIED ({v.method}); stored={added}")
         elif verbose:
             print(f"  -> not verified (playbook claimed={claimed})")
+        if graph:
+            graph.mark_test(str(target), vc, step["endpoint"], v.verified)
         summary.append((vc, step["endpoint"], claimed, v.verified))
+        return v
+
+    # ---- main pass: the planned objectives --------------------------------
+    for step in plan:
+        vc = step["vuln_class"]
+        actor = None
+        pb_token = None
+        if vc == "idor":
+            tok, uid = ensure_lowpriv()
+            if not tok:
+                if verbose:
+                    print(f"\n=== {vc.upper()} :: {step['endpoint']} ===")
+                    print("  (skipped: low-priv session unavailable)")
+                summary.append((vc, step["endpoint"], None, False))
+                continue
+            pb_token, actor = tok, uid
+        if verbose:
+            print(f"\n=== {vc.upper()} :: {step['endpoint']} ===")
+        process_step(step, pb_token, actor)
+
+    # ---- chaining pass: post-auth IDOR sweep over the graph surface --------
+    if graph is not None and getattr(graph, "ok", False):
+        tok, uid = ensure_lowpriv()
+        if tok:
+            tested = {ep for (vc, ep, *_rest) in summary if vc == "idor"}
+            extra = graph.endpoints(str(target), id_in_path=True)
+            chained = [e for e in extra
+                       if f"{e['method']} {e['path']}" not in tested
+                       and _REAL_ID.search(e["path"])][:20]
+            if chained and verbose:
+                print(f"\n[chain] post-auth sweep: {len(chained)} more id-in-path "
+                      f"endpoint(s) from the graph")
+            for e in chained:
+                label = f"{e['method']} {e['path']}"
+                step = {"vuln_class": "idor", "severity": "high", "endpoint": label,
+                        "title": f"IDOR on {e['path']} (chained)",
+                        "objective": _idor_obj(base, SimpleNamespace(method=e["method"], path=e["path"]))}
+                if verbose:
+                    print(f"\n=== IDOR (chained) :: {label} ===")
+                process_step(step, tok, uid)
+
+    # ---- professional-tool pass (nuclei/dalfox/nikto/... via real binaries) --
+    if pro:
+        try:
+            from .protools_integrate import run_pro_pass
+            pro_summary, _notes = run_pro_pass(
+                target, scope, base, store, graph=graph, select=pro_select,
+                extra=pro_extra, approve=pro_approve,
+                allow_aggressive=pro_allow_aggressive, verbose=verbose)
+            summary.extend(pro_summary)
+        except Exception as e:
+            if verbose:
+                print(f"\n[pro] professional-tool pass skipped: {e}")
 
     if verbose:
         print(f"\n{'='*50}\nASSESSMENT COMPLETE — {len(store)} verified finding(s)")
@@ -98,3 +161,4 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
             tag = "VERIFIED" if ok else ("skipped " if c is None else "  --    ")
             print(f"  [{tag}] {vc:5} {ep}  (claimed={c})")
     return store, summary
+

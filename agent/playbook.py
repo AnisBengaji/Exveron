@@ -1,7 +1,6 @@
-"""Per-vuln-class playbooks as a LangGraph. Escalation per objective:
-  1. memory + static payloads (deterministic, reliable)
-  2. reflect: LLM reads the failed responses, proposes new payloads, remembers wins
-  3. agent fallback: bounded ReAct loop
+"""Per-vuln-class playbooks as a LangGraph. auth/sqli/xss escalate
+(memory+static payloads -> reflect -> agent fallback); ci/lfi/ssti/idor are
+deterministic-only. Payloads are reused from memory and new wins are remembered.
 Returns a `log` dict compatible with the validator."""
 from __future__ import annotations
 import json
@@ -14,12 +13,16 @@ from langgraph.graph import START, END, StateGraph
 from . import memory, payloads as P
 from .loop import run as agent_run
 
+ESCALATE = ("auth", "sqli", "xss")
+DETERMINISTIC = ("idor", "ci", "lfi", "ssti")
+
 
 class PBState(TypedDict, total=False):
     vuln_class: str
     base: str
     path: str
     param: str
+    method: str
     fields: list
     token: str
     objective: str
@@ -49,7 +52,17 @@ def _mk(name, res):
 
 def _dedup(xs):
     return list(dict.fromkeys(xs))
-    
+
+
+def _html_reflected(payload, out):
+    """A payload counts as reflected-XSS only in an HTML response. Echoing it in a
+    JSON body (what APIs do) is not executable, so it must not be treated as a hit."""
+    low = (out or "").lower()
+    if not ("<html" in low or "<!doctype" in low or "<body" in low or "text/html" in low):
+        return False
+    return payload in (out or "")
+
+
 def _extract_payload(vc, args):
     data = args.get("data")
     url = args.get("url", "")
@@ -57,7 +70,7 @@ def _extract_payload(vc, args):
         for k, v in data.items():
             if "mail" in k.lower() or k.lower() in ("email", "username", "user"):
                 return v
-    if vc in ("sqli", "xss"):
+    if vc in ("sqli", "xss", "ci", "lfi", "ssti"):
         if isinstance(data, dict):
             for v in data.values():
                 if isinstance(v, str) and v:
@@ -70,7 +83,6 @@ def _extract_payload(vc, args):
 
 
 def _winning_payload(vc, log):
-    """Find the payload in a fallback log whose tool result showed the success signal."""
     events = log.get("events", [])
     for i, e in enumerate(events):
         if e.get("kind") != "tool" or not e.get("ok"):
@@ -85,19 +97,36 @@ def _winning_payload(vc, log):
     return None
 
 
-def build_playbook(tools, llm, scope, verbose=True):
+def build_playbook(tools, llm, scope, verbose=True, deep=False):
     def _fields(state):
         f = state.get("fields") or ["email", "password"]
         return (f[0], f[1] if len(f) > 1 else "password")
 
-     def _try(vc, state, p):
+    def _get_with(state, p):
+        param = state.get("param") or "q"
+        url = state["base"] + state["path"]
+        qurl = f"{url}?{param}=" + urllib.parse.quote(p, safe="")
+        return tools.dispatch("http", {"url": qurl, "method": "GET"})
+
+    def _send_payload(state, p):
+        """Deliver one payload into the parameter under test — as a GET query arg,
+        or as a POST/PUT JSON body field, per the endpoint's own method. Lets
+        injection classes test API endpoints, not just GET query params."""
+        method = (state.get("method") or "GET").upper()
+        if method == "GET":
+            return _get_with(state, p)
+        param = state.get("param") or "q"
+        url = state["base"] + state["path"]
+        return tools.dispatch("http", {"url": url, "method": method,
+                                       "data": {param: p}, "json": True})
+
+    def _try(vc, state, p):
         """Run one payload for a class; return (success_signal, event)."""
         url = state["base"] + state["path"]
-        param = state.get("param") or "q"
         if vc == "auth":
             ef, pf = _fields(state)
             last = None
-            for use_json in (True, False):      # some logins only inject via one encoding
+            for use_json in (True, False):
                 res = tools.dispatch("http", {"url": url, "method": "POST",
                                               "data": {ef: p, pf: "Pass1234"}, "json": use_json})
                 last = _mk("http", res)
@@ -105,13 +134,20 @@ def build_playbook(tools, llm, scope, verbose=True):
                     return True, last
             return False, last
         if vc == "sqli":
-            qurl = f"{url}?{param}=" + urllib.parse.quote(p, safe="")
-            res = tools.dispatch("http", {"url": qurl, "method": "GET"})
+            res = _send_payload(state, p)
             return P.has_sqlerror(res.output), _mk("http", res)
         if vc == "xss":
-            qurl = f"{url}?{param}=" + urllib.parse.quote(p, safe="")
-            res = tools.dispatch("http", {"url": qurl, "method": "GET"})
-            return P.reflected(p, res.output), _mk("http", res)
+            res = _send_payload(state, p)
+            return _html_reflected(p, res.output), _mk("http", res)
+        if vc == "ci":
+            res = _send_payload(state, p)
+            return P.cmd_exec(res.output), _mk("http", res)
+        if vc == "lfi":
+            res = _send_payload(state, p)
+            return P.lfi_read(res.output), _mk("http", res)
+        if vc == "ssti":
+            res = _send_payload(state, p)
+            return P.ssti_eval(p, res.output), _mk("http", res)
         return False, None
 
     def _run_payloads(vc, state, candidates):
@@ -123,7 +159,7 @@ def build_playbook(tools, llm, scope, verbose=True):
             if verbose:
                 print(f"    [{vc}] payload {p!r} -> {'HIT' if ok else 'no'}")
             if ok:
-                memory.remember(vc, p)          # reinforce what worked
+                memory.remember(vc, p)
                 return {"events": evs, "steps": len(evs), "success": True, "done": True}
         return {"events": evs, "steps": len(evs)}
 
@@ -141,17 +177,61 @@ def build_playbook(tools, llm, scope, verbose=True):
         return out
 
     def pb_xss(state):
-        return _run_payloads("xss", state, _dedup(memory.recall("xss") + P.XSS))
+        cands = _dedup(memory.recall("xss") + P.XSS)
+        evs = []
+        # 1. server-side reflection (HTTP)
+        for p in cands:
+            ok, ev = _try("xss", state, p)
+            if ev:
+                evs.append(ev)
+            if verbose:
+                print(f"    [xss] payload {p!r} -> {'HIT' if ok else 'no'}")
+            if ok:
+                memory.remember("xss", p)
+                return {"events": evs, "steps": len(evs), "success": True, "done": True}
+        # 2. client-side / DOM execution (headless browser), tested against the
+        #    ENDPOINT UNDER TEST (direct + SPA hash-route mirrors of this path)
+        from .browser import browser_available, verify_xss_endpoint
+        if not browser_available():
+            if verbose:
+                print("    [xss/browser] playwright not installed; skipping browser check")
+            return {"events": evs, "steps": len(evs)}
+        base = state["base"]
+        path = state["path"]
+        param = state.get("param") or "q"
+        for p in cands:
+            fired, fired_url, detail = verify_xss_endpoint(base, path, param, p)
+            evs.append({"kind": "tool", "name": "browser", "ok": True,
+                        "output": (f"BROWSER-XSS-FIRED at {fired_url}\npayload={p}"
+                                   if fired else
+                                   f"browser: no execution for {p!r} on {path} ({detail})"),
+                        "meta": {"fired": fired, "url": fired_url}})
+            if verbose:
+                print(f"    [xss/browser] payload {p!r} on {path} -> "
+                      f"{'FIRED @ ' + fired_url if fired else 'no'}")
+            if fired:
+                memory.remember("xss", p)
+                return {"events": evs, "steps": len(evs), "success": True, "done": True}
+        return {"events": evs, "steps": len(evs)}
+
+    def pb_ci(state):
+        return _run_payloads("ci", state, _dedup(memory.recall("ci") + P.CMD))
+
+    def pb_lfi(state):
+        return _run_payloads("lfi", state, _dedup(memory.recall("lfi") + P.LFI))
+
+    def pb_ssti(state):
+        return _run_payloads("ssti", state, _dedup(memory.recall("ssti") + P.SSTI))
 
     def pb_idor(state):
         url = state["base"] + state["path"]; tok = state.get("token")
         res = tools.dispatch("http", {"url": url, "method": "GET",
                                       "headers": {"Authorization": f"Bearer {tok}"}})
-        if verbose: print("    [idor] authed request -> HTTP in body (validator decides owner)")
+        if verbose:
+            print("    [idor] authed request -> HTTP in body (validator decides owner)")
         return {"events": [_mk("http", res)], "steps": 1, "done": True}
 
     def reflect(state):
-        """LLM reads the failed attempts and proposes new payloads; remember wins."""
         vc = state["vuln_class"]
         recent = [e.get("output", "")[:300] for e in state.get("events", [])
                   if e.get("kind") == "tool"][-3:]
@@ -176,7 +256,8 @@ def build_playbook(tools, llm, scope, verbose=True):
                 evs.append(ev)
             if ok:
                 memory.remember(vc, p)
-                if verbose: print(f"    [reflect] NEW payload worked, remembered: {p!r}")
+                if verbose:
+                    print(f"    [reflect] NEW payload worked, remembered: {p!r}")
                 return {"events": evs, "steps": len(evs), "success": True, "done": True}
         return {"events": evs, "steps": len(evs)}
 
@@ -195,35 +276,51 @@ def build_playbook(tools, llm, scope, verbose=True):
                 "success": bool(log.get("success")), "done": True}
 
     def route(state):
-        return state["vuln_class"] if state["vuln_class"] in ("auth", "sqli", "xss", "idor") else "agent"
+        vc = state["vuln_class"]
+        return vc if vc in ESCALATE + DETERMINISTIC else "agent"
 
     def after_pb(state):
         return "end" if state.get("success") else "reflect"
 
     def after_reflect(state):
-        return "end" if state.get("success") else "agent"
+        if state.get("success"):
+            return "end"
+        # the full LLM agent fallback is slow and, on a small model, unreliable —
+        # only run it when deep mode is explicitly requested.
+        return "agent" if deep else "end"
 
     g = StateGraph(PBState)
-    g.add_node("auth", pb_auth); g.add_node("sqli", pb_sqli)
-    g.add_node("xss", pb_xss); g.add_node("idor", pb_idor)
-    g.add_node("reflect", reflect); g.add_node("agent", agent_fallback)
-    g.add_conditional_edges(START, route,
-        {"auth": "auth", "sqli": "sqli", "xss": "xss", "idor": "idor", "agent": "agent"})
-    for n in ("auth", "sqli", "xss"):
+    g.add_node("auth", pb_auth)
+    g.add_node("sqli", pb_sqli)
+    g.add_node("xss", pb_xss)
+    g.add_node("ci", pb_ci)
+    g.add_node("lfi", pb_lfi)
+    g.add_node("ssti", pb_ssti)
+    g.add_node("idor", pb_idor)
+    g.add_node("reflect", reflect)
+    g.add_node("agent", agent_fallback)
+
+    g.add_conditional_edges(START, route, {
+        "auth": "auth", "sqli": "sqli", "xss": "xss",
+        "ci": "ci", "lfi": "lfi", "ssti": "ssti", "idor": "idor", "agent": "agent",
+    })
+    for n in ESCALATE:
         g.add_conditional_edges(n, after_pb, {"end": END, "reflect": "reflect"})
     g.add_conditional_edges("reflect", after_reflect, {"end": END, "agent": "agent"})
-    g.add_edge("idor", END)
-    g.add_edge("agent", END)
+    for n in ("ci", "lfi", "ssti", "idor", "agent"):
+        g.add_edge(n, END)
     return g.compile()
 
 
 def run_objective(graph, step, base, token, target):
-    _, path, param = _parse_endpoint(step["endpoint"])
+    method, path, param = _parse_endpoint(step["endpoint"])
     init = {"vuln_class": step["vuln_class"], "base": base, "path": path,
-            "param": param or "q", "fields": step.get("fields", ["email", "password"]),
+            "param": param or "q", "method": method,
+            "fields": step.get("fields", ["email", "password"]),
             "token": token, "objective": step["objective"], "target": target,
             "events": [], "steps": 0, "success": False, "done": False}
     out = graph.invoke(init)
     return {"objective": step["objective"], "target": target,
             "events": out.get("events", []), "success": bool(out.get("success")),
             "stop": "playbook", "steps": out.get("steps", 0)}
+

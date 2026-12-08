@@ -29,3 +29,10 @@ rag_index.json
 .venv/
 chroma_db/
 rag_index.json
+.venv/
+chroma_db/
+rag_index.json
+findings_*.json
+findings.json
+__pycache__/
+*.pyc

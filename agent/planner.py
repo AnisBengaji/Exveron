@@ -1,12 +1,14 @@
 """Turn a discovered Surface into an assessment plan for the orchestrator.
 Deterministic surface -> vuln-test mapping. Objectives carry NO payload hints:
-recon + RAG + tools must find the exploit. That is the autonomy test."""
+recon + playbooks + tools must find the exploit. That is the autonomy test."""
 from __future__ import annotations
 
 from agent.recon import Surface
 
-_SEV = {"auth": "critical", "sqli": "high", "idor": "high", "xss": "medium"}
-_ORDER = {"auth": 0, "idor": 1, "sqli": 2, "xss": 3}   # auth first (captures token), idor next
+_SEV = {"auth": "critical", "sqli": "high", "idor": "high", "xss": "medium",
+        "ci": "critical", "lfi": "high", "ssti": "critical"}
+# auth first (captures a token), idor next, then injection classes
+_ORDER = {"auth": 0, "idor": 1, "sqli": 2, "ci": 3, "lfi": 4, "ssti": 5, "xss": 6}
 
 
 def _auth_obj(base, e):
@@ -26,6 +28,21 @@ def _xss_obj(base, e, param):
             f"{e.method} {base}{e.path} reflects an injected HTML/script payload "
             "UNescaped in the response body. If it is escaped (e.g. JSON), report NOT vulnerable.")
 
+def _ci_obj(base, e, param):
+    return (f"Target base URL: {base}\nTest the '{param}' parameter of {e.method} "
+            f"{base}{e.path} for OS command injection. Inject a shell command and report "
+            "whether its output (for example the result of `id`) appears in the response.")
+
+def _lfi_obj(base, e, param):
+    return (f"Target base URL: {base}\nTest the '{param}' parameter of {e.method} "
+            f"{base}{e.path} for path traversal / local file inclusion. Attempt to read "
+            "/etc/passwd and report whether its contents appear in the response.")
+
+def _ssti_obj(base, e, param):
+    return (f"Target base URL: {base}\nTest the '{param}' parameter of {e.method} "
+            f"{base}{e.path} for server-side template injection. Inject an arithmetic "
+            "expression and report whether it is evaluated in the response.")
+
 def _idor_obj(base, e):
     return (f"Target base URL: {base}\nYou have a valid auth token below. Use it in the "
             f"Authorization header (Bearer <token>) to request {e.method} {base}{e.path} "
@@ -33,7 +50,7 @@ def _idor_obj(base, e):
             "data is returned.\nTOKEN: {token}")
 
 
-def plan_from_surface(surface: Surface, max_steps: int = 12) -> list[dict]:
+def plan_from_surface(surface: Surface, max_steps: int = 16) -> list[dict]:
     base, plan, seen = surface.base, [], set()
 
     def add(vc, e, obj, param=None, title=None):
@@ -56,6 +73,10 @@ def plan_from_surface(surface: Surface, max_steps: int = 12) -> list[dict]:
             add("sqli", e, _sqli_obj(base, e, param), param, f"SQLi in '{param}' on {e.path}")
             if e.method == "GET":
                 add("xss", e, _xss_obj(base, e, param), param, f"Reflected XSS in '{param}' on {e.path}")
+                add("ci", e, _ci_obj(base, e, param), param, f"Command injection in '{param}' on {e.path}")
+                add("lfi", e, _lfi_obj(base, e, param), param, f"Path traversal in '{param}' on {e.path}")
+                add("ssti", e, _ssti_obj(base, e, param), param, f"SSTI in '{param}' on {e.path}")
 
     plan.sort(key=lambda s: _ORDER.get(s["vuln_class"], 9))
     return plan[:max_steps]
+
