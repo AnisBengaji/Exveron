@@ -55,6 +55,18 @@ CLASS_INFO = {
         "remediation": ("Context-aware output encoding; a strict Content-Security-Policy; treat all "
                         "reflected input as untrusted; prefer framework auto-escaping."),
     },
+    "bola": {
+        "name": "Broken object-level authorization (BOLA)",
+        "owasp": ("A01:2021", "Broken Access Control"),
+        "cwe": ("CWE-639", "Authorization Bypass Through User-Controlled Key"),
+        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:L/A:N",
+        "cvss_score": 7.1,
+        "atlas": None,
+        "impact": "Any authenticated user can read another user's object by changing an identifier in the path.",
+        "remediation": ("Enforce per-object ownership on every request (does the caller own / may "
+                        "access this object?); never authorize by authentication alone; use "
+                        "unguessable identifiers as defense-in-depth."),
+    },
     "idor": {
         "name": "Insecure direct object reference (broken access control)",
         "owasp": ("A01:2021", "Broken Access Control"),

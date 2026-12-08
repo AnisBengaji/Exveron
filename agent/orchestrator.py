@@ -69,7 +69,7 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
 
     def process_step(step, pb_token, actor):
         vc = step["vuln_class"]
-        log = run_objective(pb, step, base, pb_token, target)
+        log = run_objective(pb, step, base, pb_token, target, actor)
         log["objective"] = step["objective"].replace("{token}", pb_token or "")
         claimed = log.get("success", False)
         v = _norm(validate(log, llm, want_role=step.get("want_role", "admin"),
@@ -108,7 +108,7 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
         vc = step["vuln_class"]
         actor = None
         pb_token = None
-        if vc == "idor":
+        if vc in ("idor", "bola"):
             tok, uid = ensure_lowpriv()
             if not tok:
                 if verbose:

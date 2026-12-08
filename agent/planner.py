@@ -5,12 +5,12 @@ from __future__ import annotations
 
 from agent.recon import Surface
 
-_SEV = {"auth": "critical", "sqli": "high", "idor": "high", "xss": "medium",
+_SEV = {"auth": "critical", "sqli": "high", "idor": "high", "bola": "high", "xss": "medium",
         "ci": "critical", "lfi": "high", "ssti": "critical",
         "dataexp": "high", "massassign": "high"}
-# auth first (captures a token), idor next, then injection classes
-_ORDER = {"auth": 0, "idor": 1, "dataexp": 2, "massassign": 3,
-          "sqli": 4, "ci": 5, "lfi": 6, "ssti": 7, "xss": 8}
+# auth first (captures a token), idor/bola next, then injection classes
+_ORDER = {"auth": 0, "idor": 1, "bola": 2, "dataexp": 3, "massassign": 4,
+          "sqli": 5, "ci": 6, "lfi": 7, "ssti": 8, "xss": 9}
 
 
 def _auth_obj(base, e):
@@ -45,6 +45,11 @@ def _ssti_obj(base, e, param):
             f"{base}{e.path} for server-side template injection. Inject an arithmetic "
             "expression and report whether it is evaluated in the response.")
 
+def _bola_obj(base, e):
+    return (f"Target base URL: {base}\nTest {e.method} {base}{e.path} for broken object-level "
+            "authorization (BOLA): use your own token to read another user's object by "
+            "substituting their id into the path.")
+
 def _dataexp_obj(base, e):
     return (f"Target base URL: {base}\nCheck whether {e.method} {base}{e.path} exposes "
             "sensitive data (credentials / PII) of users in its response.")
@@ -78,6 +83,8 @@ def plan_from_surface(surface: Surface, max_steps: int = 16) -> list[dict]:
             add("auth", e, _auth_obj(base, e), title=f"Auth bypass on {e.path}")
         if e.id_in_path:
             add("idor", e, _idor_obj(base, e), title=f"IDOR on {e.path}")
+        if e.method == "GET" and "{" in e.path and not e.id_in_path:
+            add("bola", e, _bola_obj(base, e), title=f"BOLA on {e.path}")
         pl = e.path.lower()
         if e.method == "GET" and any(k in pl for k in
                                      ("user", "debug", "account", "admin", "export", "dump")):

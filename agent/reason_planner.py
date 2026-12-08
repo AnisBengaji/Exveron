@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 
-ALLOWED = ("auth", "idor", "sqli", "xss", "ci", "lfi", "ssti", "dataexp", "massassign")
+ALLOWED = ("auth", "idor", "bola", "sqli", "xss", "ci", "lfi", "ssti", "dataexp", "massassign")
 
 # JSON schema forcing an ARRAY of test objects (qwen3 in json mode otherwise tends
 # to emit a single object). Passed to Ollama's structured-output `format`.
@@ -72,6 +72,8 @@ running and prioritise them. Reason from each endpoint's PATH, PARAMETER NAMES, 
 METHOD, STATUS and flags:
 - a search/query/filter parameter suggests SQL injection and reflected XSS
 - a numeric id in the path on a protected resource suggests IDOR
+- a GET path with an object identifier like /users/{{username}} or /orders/{{id}} suggests \
+broken object-level authorization (bola) — set param null
 - a login endpoint suggests authentication bypass
 - a parameter named like file/path/page/include/template/url suggests LFI or SSTI
 - a parameter whose value could reach a shell/command suggests command injection
@@ -85,7 +87,7 @@ thing twice.{techline}
 ATTACK SURFACE:
 {table}
 
-Allowed vuln_class values: auth, idor, sqli, xss, ci, lfi, ssti, dataexp, massassign.
+Allowed vuln_class values: auth, idor, bola, sqli, xss, ci, lfi, ssti, dataexp, massassign.
 Return ONLY a JSON array (no prose), each item exactly:
 {{"ep": <endpoint index int>, "param": <parameter name string or null>, \
 "vuln_class": <one allowed value>, "priority": <1=highest..5=lowest int>, \
@@ -93,6 +95,7 @@ Return ONLY a JSON array (no prose), each item exactly:
 Rules:
 - "auth" only on a login endpoint; set param null.
 - "idor" only where an id is in the path; set param null.
+- "bola" only on a GET path containing an {{id}}/{{username}} placeholder; set param null.
 - "dataexp" on a listing/debug endpoint; "massassign" on a create/update endpoint; set param null.
 - "sqli","xss","ci","lfi","ssti" require a GET endpoint and a param that exists on it.
 Give at most {max_steps} items, most promising first."""
@@ -187,6 +190,14 @@ def _build(base, cands, items, max_steps, verbose):
             obj = _idor_obj(base, e)
             label = f"{e.method} {e.path}"
             extra, title = {}, f"IDOR on {e.path}"
+        elif vc == "bola":
+            if "{" not in e.path or e.method != "GET":
+                continue
+            obj = (f"Target base URL: {base}\nTest {e.method} {base}{e.path} for broken "
+                   "object-level authorization (BOLA): use your own token to read another "
+                   "user's object by substituting their id into the path.")
+            label = f"{e.method} {e.path}"
+            extra, title = {}, f"BOLA on {e.path}"
         elif vc == "dataexp":
             obj = (f"Target base URL: {base}\nCheck whether {e.method} {base}{e.path} "
                    "exposes sensitive data (credentials / PII) of users in its response.")

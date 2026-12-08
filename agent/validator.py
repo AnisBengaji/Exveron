@@ -157,6 +157,42 @@ def _massassign_hit(log, uname):
     return None
 
 
+def _next_http(events, i):
+    """The next real HTTP response after index i (skipping bola marker events)."""
+    for e in events[i + 1:]:
+        if e.get("kind") == "tool" and e.get("name") != "bola" and "HTTP " in (e.get("output") or ""):
+            return e.get("output", "")
+    return ""
+
+
+def _bola_hit(log):
+    """Confirmed only if we read another user's object WITH our token AND the same
+    object is denied anonymously (proving it's access-controlled, not just public)."""
+    ev = _evidence(log)
+    m = re.search(r"victim=(\S+)", ev)
+    victim = m.group(1) if m else None
+    events = log.get("events", [])
+    authed_hit = anon_denied = anon_open = False
+    for idx, e in enumerate(events):
+        out = e.get("output", "")
+        if "authed-request" in out:
+            resp = _next_http(events, idx)
+            if "HTTP 200" in resp and victim and victim in resp:
+                authed_hit = True
+        elif "anon-request" in out:
+            resp = _next_http(events, idx)
+            if "HTTP 401" in resp or "HTTP 403" in resp:
+                anon_denied = True
+            elif "HTTP 200" in resp:
+                anon_open = True
+    if authed_hit and anon_denied:
+        return _ok("bola-crossaccess",
+                   f"accessed another user ({victim})'s object with our token; anonymous access is denied")
+    if authed_hit and anon_open:
+        return _no("bola", "resource is public (no auth required) — data exposure, not object-level authz")
+    return _no("bola", "could not cross-access another user's object with our token")
+
+
 def _llm_judge(llm, objective, ev):
     prompt = (
         "You are a STRICT security-finding validator. Decide ONLY from the EVIDENCE "
@@ -219,6 +255,9 @@ def validate(log, llm=None, want_role="admin", vuln_class=None, actor_id=None):
         if _SSTI_RESULT in ev:
             return _ok("ssti-eval", "injected template expression was evaluated (1337*31337)")
         return _no("ssti-eval", "template expression was not evaluated")
+
+    if vuln_class == "bola":
+        return _bola_hit(log)
 
     if vuln_class == "dataexp":
         n = len(_SENS_RE.findall(ev))
