@@ -45,12 +45,22 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
                    base=None, graph=None, verbose=True,
                    pro=False, pro_select=None, pro_extra=None,
                    pro_approve=None, pro_allow_aggressive=False,
-                   creds=None, login_url=None, deep=False):
+                   creds=None, login_url=None, deep=False, on_event=None):
+    # on_event(dict) is an optional progress hook (e.g. for the web UI); default
+    # None preserves the original behaviour exactly.
+    def emit(**ev):
+        if on_event:
+            try:
+                on_event(ev)
+            except Exception:
+                pass
+
     store = FindingsStore(store_path)
     base = base or _derive_base(plan, target)
     pb = build_playbook(tools, llm, scope, verbose=verbose, deep=deep)
     summary = []
     session = {"lp_token": None, "lp_uid": None, "lp_tried": False}
+    emit(type="status", stage="exploit", message=f"testing {len(plan)} objective(s)", base=base)
 
     # persist the reasoned plan as hypotheses (coverage + cross-run memory)
     if graph is not None and getattr(graph, "ok", False):
@@ -69,11 +79,17 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
 
     def process_step(step, pb_token, actor):
         vc = step["vuln_class"]
+        emit(type="objective", state="start", vuln_class=vc, endpoint=step["endpoint"],
+             severity=step.get("severity", "medium"), title=step.get("title", ""))
         log = run_objective(pb, step, base, pb_token, target, actor)
         log["objective"] = step["objective"].replace("{token}", pb_token or "")
         claimed = log.get("success", False)
         v = _norm(validate(log, llm, want_role=step.get("want_role", "admin"),
                            vuln_class=vc, actor_id=actor))
+        emit(type="verdict", vuln_class=vc, endpoint=step["endpoint"],
+             severity=step.get("severity", "medium"), title=step.get("title", ""),
+             claimed=bool(claimed), verified=bool(v.verified),
+             method=v.method, detail=v.detail)
         if v.verified:
             added = store.add(Finding(
                 vuln_class=vc, target=str(target), endpoint=step["endpoint"],
@@ -94,6 +110,10 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
                         str(target), "admin-token", detail=v.detail,
                         identity={"role": step.get("want_role", "admin"), "uid": ""},
                         from_finding=f"{vc}|{step['endpoint']}")
+            emit(type="finding", vuln_class=vc, endpoint=step["endpoint"],
+                 severity=step.get("severity", "medium"),
+                 title=step.get("title", step["objective"][:80]),
+                 method=v.method, detail=v.detail, stored=bool(added))
             if verbose:
                 print(f"  -> VERIFIED ({v.method}); stored={added}")
         elif verbose:
@@ -155,10 +175,12 @@ def run_assessment(target, scope, tools, llm, plan, store_path="findings.json",
             if verbose:
                 print(f"\n[pro] professional-tool pass skipped: {e}")
 
+    emit(type="complete", verified=len(store), tested=len(summary),
+         summary=[{"vuln_class": vc, "endpoint": ep, "claimed": c, "verified": ok}
+                  for vc, ep, c, ok in summary])
     if verbose:
         print(f"\n{'='*50}\nASSESSMENT COMPLETE — {len(store)} verified finding(s)")
         for vc, ep, c, ok in summary:
             tag = "VERIFIED" if ok else ("skipped " if c is None else "  --    ")
             print(f"  [{tag}] {vc:5} {ep}  (claimed={c})")
     return store, summary
-
