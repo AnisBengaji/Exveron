@@ -47,7 +47,7 @@ flowchart LR
 Under the hood it's four parts: the agent that runs the assessment, a knowledge base
 it can look techniques up in (RAG), the exploitation tools, and the models.
 
-![Architecture](architecture.png)
+![Architecture](docs/architecture.png)
 
 ## The web UI
 
@@ -57,7 +57,7 @@ whole assessment happen live — recon, plan, each check passing or failing, the
 verified findings, and a report you can download. If the target isn't in scope, it
 politely refuses.
 
-![Live assessment](docs/ui-assessment.png)
+![Live assessment](ui-assessment.png)
 
 ## Getting started
 
