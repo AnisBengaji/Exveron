@@ -4,14 +4,14 @@
 
 # Exveron
 
-**An autonomous red-team agent for web & API targets — that stays on a leash.**
+**An autonomous red-team agent for web & API targets**
 
 </div>
 
 Give Exveron a target and a goal. It maps the site, figures out which attacks are
 worth trying, runs them with real tools, and — this is the important part — **proves
 each bug is real before it reports it.** It can only ever touch targets you've
-allowed; that limit is enforced in the code, not just asked for in a prompt.
+allowed.
 
 The idea behind it is simple: an AI pentester is useful not because it hacks on its
 own, but because it cuts down the time between *noticing something* and *knowing what
