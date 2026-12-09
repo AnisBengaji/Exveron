@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/ui-welcome.png" alt="Exveron" width="620" />
+<img src="ui-welcome.png" alt="Exveron" width="620" />
 
 # Exveron
 
@@ -47,7 +47,7 @@ flowchart LR
 Under the hood it's four parts: the agent that runs the assessment, a knowledge base
 it can look techniques up in (RAG), the exploitation tools, and the models.
 
-![Architecture](docs/architecture.png)
+![Architecture](architecture.png)
 
 ## The web UI
 
